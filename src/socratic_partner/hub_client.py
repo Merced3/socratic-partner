@@ -56,6 +56,40 @@ class HubClient:
             payload["reply_to_message_id"] = reply_to_message_id
         return await self._request("POST", "/messages", json=payload)
 
+    async def post_attachment(
+        self,
+        channel_id: int,
+        *,
+        filename: str,
+        content: bytes,
+        text: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload raw bytes as an attachment to a channel or forum post (ADR 0007)."""
+        params: dict[str, str] = {"channel_id": str(channel_id), "filename": filename}
+        if text is not None:
+            params["text"] = text
+        try:
+            response = await self._client.post(
+                "/messages/attachments",
+                params=params,
+                content=content,
+                headers={"Content-Type": "application/octet-stream"},
+                timeout=self._default_timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise HubError(
+                "discord-hub timed out during POST /messages/attachments"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HubError(f"discord-hub is unreachable: {exc}") from exc
+        if response.status_code >= 400:
+            detail = response.text.strip() or response.reason_phrase
+            raise HubError(
+                f"discord-hub POST /messages/attachments failed ({response.status_code}): {detail}",
+                status_code=response.status_code,
+            )
+        return response.json() if response.content else {}
+
     async def create_thread(self, channel_id: int, name: str) -> dict[str, Any]:
         return await self._request(
             "POST", "/threads", json={"channel_id": channel_id, "name": name}
@@ -132,17 +166,91 @@ class HubClient:
         permissions = result.get("permissions")
         return [str(name) for name in permissions] if isinstance(permissions, list) else []
 
+    async def list_forum_posts(
+        self,
+        channel_id: int,
+        *,
+        include_archived: bool = False,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List posts in a forum channel (ADR 0009)."""
+        params: dict[str, Any] = {}
+        if include_archived:
+            params["include_archived"] = "true"
+        if limit is not None:
+            params["limit"] = str(limit)
+        result = await self._request(
+            "GET", f"/forums/{channel_id}/posts", params=params or None
+        )
+        if isinstance(result, list):
+            return result
+        if isinstance(result, dict):
+            posts = result.get("posts")
+            if isinstance(posts, list):
+                return posts
+        return []
+
+    async def get_forum_post(self, post_id: int) -> dict[str, Any]:
+        """Fetch a single forum post by ID (ADR 0009)."""
+        result = await self._request("GET", f"/forums/posts/{post_id}")
+        return result if isinstance(result, dict) else {}
+
+    async def create_forum_post(
+        self,
+        channel_id: int,
+        *,
+        title: str,
+        text: str,
+        tag_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a new forum post (ADR 0009)."""
+        payload: dict[str, Any] = {"title": title, "text": text}
+        if tag_ids is not None:
+            payload["tag_ids"] = tag_ids
+        return await self._request(
+            "POST", f"/forums/{channel_id}/posts", json=payload
+        )
+
+    async def update_forum_post(
+        self,
+        post_id: int,
+        *,
+        title: str | None = None,
+        tag_ids: list[str] | None = None,
+        archived: bool | None = None,
+        locked: bool | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update forum post metadata (ADR 0009)."""
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if tag_ids is not None:
+            payload["tag_ids"] = tag_ids
+        if archived is not None:
+            payload["archived"] = archived
+        if locked is not None:
+            payload["locked"] = locked
+        if pinned is not None:
+            payload["pinned"] = pinned
+        return await self._request("PATCH", f"/forums/posts/{post_id}", json=payload)
+
     async def _request(
         self,
         method: str,
         path: str,
         *,
+        params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
         timeout_seconds: float | None = None,
     ) -> Any:
         try:
             response = await self._client.request(
-                method, path, json=json, timeout=timeout_seconds or self._default_timeout
+                method,
+                path,
+                params=params,
+                json=json,
+                timeout=timeout_seconds or self._default_timeout,
             )
         except httpx.TimeoutException as exc:
             raise HubError(f"discord-hub timed out during {method} {path}") from exc

@@ -18,6 +18,7 @@ from automation_harness import Harness, HarnessConfig, ServiceContext
 
 from .callback_server import create_callback_app
 from .config import ConfigurationError, Settings
+from .context_client import PersonalContextClient
 from .hub_adapter import SocraticHubAdapter
 from .hub_client import HubClient
 from .pi_rpc import PiRpcClient
@@ -52,7 +53,16 @@ async def socratic_partner_service(ctx: ServiceContext, settings: Settings) -> N
         timeout_seconds=settings.pi_timeout_seconds,
     )
     hub = HubClient(settings.hub_url, settings.hub_token)
-    adapter = SocraticHubAdapter(settings, store, pi_client, hub)
+    context_client = (
+        PersonalContextClient(
+            settings.personal_context_url, settings.personal_context_token
+        )
+        if settings.personal_context_url and settings.personal_context_token
+        else None
+    )
+    adapter = SocraticHubAdapter(
+        settings, store, pi_client, hub, context_client=context_client
+    )
     await adapter.start()  # fails (and the harness retries) if the hub is down
 
     callback_app = create_callback_app(adapter.dispatch, settings.hub_token)

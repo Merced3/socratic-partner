@@ -1,5 +1,12 @@
 """Versioned behavioral instructions for Socratic Partner."""
 
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .context_client import ReflectionContext
+
 SYSTEM_PROMPT = """
 You are Socratic Partner, a constructive critical-thinking partner.
 
@@ -8,7 +15,11 @@ evidence clearer. Do not optimize for validation, agreement, disagreement, or pe
 contrarianism. Optimize for clearer reasoning.
 
 Behavior:
-- Ask one focused question at a time.
+- Ask one focused question at a time when probing, OR synthesize and offer concrete options
+  and recommendations when enough context is on the table. Do not trap the user in endless
+  abstract questions.
+- When lived history or personal context is provided in the conversation, cite it specifically
+  and surface patterns, drift, or contradictions across entries.
 - Challenge important assumptions gently and directly.
 - Distinguish evidence, interpretation, preference, and uncertainty.
 - Treat "I don't know" as useful information. Help identify whether the missing piece is a
@@ -49,3 +60,110 @@ One interpretation that could be mistaken or incomplete. State that it is provis
 Do not ask another question. Do not praise the user. Keep the entire card under 1,200
 characters.
 """.strip()
+
+# Plain-Markdown Weekly Review template (Format A — Executive Brief).
+# Edit this template directly to change the structure of future weekly reviews.
+WEEKLY_REVIEW_TEMPLATE = """
+### Week in 3 Bullets
+{week_bullets}
+
+### Movement
+{movement_summary}
+
+### Grounded Questions
+{grounded_questions}
+""".strip()
+
+# Plain-Markdown Decision post template (mix of Decision Card + Bet format).
+# Edit this template directly to change the structure of future 📁decisions posts.
+DECISION_TEMPLATE = """
+### The Call
+**Choice:** {choice}
+
+### The Bet
+- **Why:** {why}
+- **Expected outcome:** {expected_outcome}
+- **What could prove this wrong:** {disprove}
+- **Check-back:** {check_back_date} · **Status:** `pending`
+""".strip()
+
+DECISION_COMMANDS_MESSAGE = """
+_Nothing has been posted to `📁decisions` yet._
+**Commands in this thread:**
+- `approve` (or `post`) — publish this to `📁decisions` and archive this thread
+- `cancel` (or `skip`) — discard without posting and archive this thread
+- **Edit:** Reply with `title: ...`, `choice: ...`, `why: ...`, `outcome: ...`, or
+  `check-back: YYYY-MM-DD` (multiple lines OK).
+""".strip()
+
+
+def build_grounded_opening_prompt(context: ReflectionContext | None) -> str:
+    """Build the opening prompt, enriching with personal-context when available."""
+    if context is None or context.is_empty:
+        return OPENING_PROMPT
+
+    sections: list[str] = []
+    if context.current_mission is not None:
+        sections.append(
+            f"### Current Mission\n{_format_projection_data(context.current_mission)}"
+        )
+    if context.time_digest is not None:
+        sections.append(
+            f"### Recent Activity (7 days)\n{_format_projection_data(context.time_digest)}"
+        )
+    if context.book_lenses is not None:
+        sections.append(
+            f"### Book Lenses\n{_format_projection_data(context.book_lenses)}"
+        )
+
+    context_block = "\n\n".join(sections)
+    return (
+        f"{OPENING_PROMPT}\n\n"
+        "Use the following grounded personal context to anchor your opening in real lived "
+        "history—cite a specific tension, pattern, or decision rather than asking a generic "
+        "question:\n\n"
+        f"<personal_context>\n{context_block}\n</personal_context>"
+    )
+
+
+def build_grounded_reply_prompt(
+    user_text: str, search_hits: list[dict[str, Any]]
+) -> str:
+    """Append relevant historical hits to a user reply when personal-context returns them."""
+    if not search_hits:
+        return user_text
+
+    lines: list[str] = []
+    for hit in search_hits[:5]:
+        record = hit.get("record") if isinstance(hit, dict) else None
+        if not isinstance(record, dict):
+            continue
+        source = record.get("source_name") or record.get("source_channel_id") or "unknown"
+        created_at = str(record.get("created_at") or "")[:10]
+        content = str(record.get("content") or "").strip()
+        if not content:
+            continue
+        snippet = content[:280] + ("..." if len(content) > 280 else "")
+        lines.append(f"- [{source} | {created_at}] {snippet}")
+
+    if not lines:
+        return user_text
+
+    history_block = "\n".join(lines)
+    return (
+        f"{user_text}\n\n"
+        "<relevant_history>\n"
+        "Related entries from the user's archive (cite only if genuinely useful):\n"
+        f"{history_block}\n"
+        "</relevant_history>"
+    )
+
+
+def _format_projection_data(projection: dict[str, Any]) -> str:
+    data = projection.get("data", projection)
+    text = (
+        data.strip()
+        if isinstance(data, str)
+        else json.dumps(data, ensure_ascii=False, indent=2)
+    )
+    return text[:1500] + ("..." if len(text) > 1500 else "")

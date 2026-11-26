@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
+from .context_client import ReflectionContext
 from .errors import ClassifiedError, classify_error
 from .operation_gate import OperationGate, OperationLease
 from .pi_rpc import PiRpcError, PiRunResult
-from .prompts import OPENING_PROMPT, SESSION_CARD_PROMPT
+from .prompts import (
+    OPENING_PROMPT,
+    SESSION_CARD_PROMPT,
+    build_grounded_opening_prompt,
+    build_grounded_reply_prompt,
+)
 from .store import ApplicationState, Conversation, ConversationStatus, StateStore
+
+logger = logging.getLogger(__name__)
+
+
+class ContextProvider(Protocol):
+    async def fetch_opening_context(self, *, digest_days: int = 7) -> ReflectionContext: ...
+
+    async def search_relevant(
+        self, query: str, *, limit: int = 5
+    ) -> list[dict[str, Any]]: ...
 
 
 class AgentRuntime(Protocol):
@@ -92,11 +109,13 @@ class SocraticApplication:
         agent: AgentRuntime,
         messenger: ConversationMessenger,
         operation_gate: OperationGate,
+        context_provider: ContextProvider | None = None,
     ) -> None:
         self.store = store
         self.agent = agent
         self.messenger = messenger
         self.operation_gate = operation_gate
+        self.context_provider = context_provider
 
     async def start_conversation(self, *, channel_id: int) -> StartedConversation:
         lease = self.operation_gate.try_acquire("starting a Socratic conversation")
@@ -119,9 +138,20 @@ class SocraticApplication:
         if self.store.get_active_conversation() is not None:
             raise ConversationAlreadyOpen("A Socratic conversation is already open.")
 
+        opening_prompt = OPENING_PROMPT
+        if self.context_provider is not None:
+            try:
+                context = await self.context_provider.fetch_opening_context(digest_days=7)
+                opening_prompt = build_grounded_opening_prompt(context)
+            except Exception as exc:
+                logger.warning(
+                    "Falling back to ungrounded opening prompt; context fetch failed: %s",
+                    exc,
+                )
+
         try:
             await self.agent.new_session()
-            result = await self.agent.prompt(OPENING_PROMPT)
+            result = await self.agent.prompt(opening_prompt)
         except PiRpcError as exc:
             raise self._record_agent_failure(exc) from exc
 
@@ -168,8 +198,20 @@ class SocraticApplication:
         if conversation.status is not ConversationStatus.OPEN:
             raise ConversationNotOpen("The Socratic conversation is not open for replies.")
 
+        cleaned_text = text.strip()
+        reply_prompt = cleaned_text
+        if self.context_provider is not None and cleaned_text:
+            try:
+                hits = await self.context_provider.search_relevant(cleaned_text, limit=5)
+                reply_prompt = build_grounded_reply_prompt(cleaned_text, hits)
+            except Exception as exc:
+                logger.warning(
+                    "Falling back to ungrounded reply prompt; context search failed: %s",
+                    exc,
+                )
+
         try:
-            result = await self.agent.prompt(text.strip())
+            result = await self.agent.prompt(reply_prompt)
         except PiRpcError as exc:
             raise self._record_agent_failure(exc) from exc
 

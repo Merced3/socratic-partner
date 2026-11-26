@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -40,6 +41,15 @@ class Settings:
     automatic_scheduler_enabled: bool
     database_url: str = "sqlite:///data/socratic_partner.sqlite3"
     test_database_url: str = "sqlite:///data/socratic_partner.test.sqlite3"
+    personal_context_url: str | None = None
+    personal_context_token: str | None = None
+    decisions_forum_channel_id: int | None = None
+    reviews_forum_channel_id: int | None = None
+    decisions_loop_enabled: bool = False
+    reviews_loop_enabled: bool = False
+    reviews_timezone: str = "America/Chicago"
+    lab_channel_id: int | None = None
+    lab_forum_channel_id: int | None = None
 
     @classmethod
     def from_environment(
@@ -103,6 +113,36 @@ class Settings:
         automatic_scheduler_enabled = _parse_bool(
             environment.get("SOCRATIC_PARTNER_AUTOMATIC_SCHEDULER_ENABLED", "false")
         )
+        personal_context_url = (
+            environment.get("SOCRATIC_PARTNER_PERSONAL_CONTEXT_URL", "").strip() or None
+        )
+        personal_context_token = (
+            environment.get("SOCRATIC_PARTNER_PERSONAL_CONTEXT_TOKEN", "").strip()
+            or None
+        )
+        decisions_forum_channel_id = _optional_positive_int(
+            environment, "SOCRATIC_PARTNER_DECISIONS_FORUM_CHANNEL_ID"
+        )
+        reviews_forum_channel_id = _optional_positive_int(
+            environment, "SOCRATIC_PARTNER_REVIEWS_FORUM_CHANNEL_ID"
+        )
+        decisions_loop_enabled = _parse_bool(
+            environment.get("SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED", "false")
+        )
+        reviews_loop_enabled = _parse_bool(
+            environment.get("SOCRATIC_PARTNER_REVIEWS_LOOP_ENABLED", "false")
+        )
+        reviews_timezone = (
+            environment.get("SOCRATIC_PARTNER_REVIEWS_TIMEZONE", "America/Chicago")
+            .strip()
+            or "America/Chicago"
+        )
+        lab_channel_id = _optional_positive_int(
+            environment, "SOCRATIC_PARTNER_LAB_CHANNEL_ID"
+        )
+        lab_forum_channel_id = _optional_positive_int(
+            environment, "SOCRATIC_PARTNER_LAB_FORUM_CHANNEL_ID"
+        )
 
         if not test_mode:
             raise ConfigurationError(
@@ -128,6 +168,34 @@ class Settings:
             raise ConfigurationError("SOCRATIC_PARTNER_PI_EXECUTABLE cannot be empty.")
         if not pi_session_directory_value:
             raise ConfigurationError("SOCRATIC_PARTNER_PI_SESSION_DIRECTORY cannot be empty.")
+        if bool(personal_context_url) != bool(personal_context_token):
+            raise ConfigurationError(
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_URL and "
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_TOKEN must either both be set "
+                "or both be unset."
+            )
+        try:
+            ZoneInfo(reviews_timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ConfigurationError(
+                f"SOCRATIC_PARTNER_REVIEWS_TIMEZONE is not a valid IANA timezone: "
+                f"{reviews_timezone!r}."
+            ) from exc
+        if decisions_loop_enabled and not personal_context_url:
+            raise ConfigurationError(
+                "SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED requires "
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_URL and "
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_TOKEN."
+            )
+        if reviews_loop_enabled and (
+            not personal_context_url or reviews_forum_channel_id is None
+        ):
+            raise ConfigurationError(
+                "SOCRATIC_PARTNER_REVIEWS_LOOP_ENABLED requires "
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_URL, "
+                "SOCRATIC_PARTNER_PERSONAL_CONTEXT_TOKEN, and "
+                "SOCRATIC_PARTNER_REVIEWS_FORUM_CHANNEL_ID."
+            )
 
         return cls(
             discord_channel_id=channel_id,
@@ -151,6 +219,15 @@ class Settings:
             pi_model=pi_model,
             pi_timeout_seconds=pi_timeout_seconds,
             automatic_scheduler_enabled=automatic_scheduler_enabled,
+            personal_context_url=personal_context_url,
+            personal_context_token=personal_context_token,
+            decisions_forum_channel_id=decisions_forum_channel_id,
+            reviews_forum_channel_id=reviews_forum_channel_id,
+            decisions_loop_enabled=decisions_loop_enabled,
+            reviews_loop_enabled=reviews_loop_enabled,
+            reviews_timezone=reviews_timezone,
+            lab_channel_id=lab_channel_id,
+            lab_forum_channel_id=lab_forum_channel_id,
         )
 
 
@@ -178,6 +255,19 @@ def _positive_int_with_default(
     raw_value = environment.get(name)
     if raw_value is None or not raw_value.strip():
         return default
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer.") from exc
+    if value <= 0:
+        raise ConfigurationError(f"{name} must be positive.")
+    return value
+
+
+def _optional_positive_int(environment: Mapping[str, str], name: str) -> int | None:
+    raw_value = environment.get(name)
+    if raw_value is None or not raw_value.strip():
+        return None
     try:
         value = int(raw_value)
     except ValueError as exc:

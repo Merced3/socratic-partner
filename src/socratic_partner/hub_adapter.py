@@ -27,8 +27,10 @@ from .application import (
     WrongConversationChannel,
 )
 from .config import Settings
+from .context_client import PersonalContextClient, PersonalContextProvider
 from .errors import ClassifiedError, classify_error
 from .hub_client import HubClient, HubError
+from .judgment import DecisionsLoop, WeeklyReviewLoop
 from .operation_gate import OperationGate, OperationLease
 from .pi_rpc import PiRpcClient, PiRpcError, PiRunResult
 from .scheduler import AutomaticScheduler
@@ -62,13 +64,13 @@ def message_authorized(
     user_id: int,
     parent_channel_id: int | None = None,
 ) -> bool:
-    """Replies are valid in the home channel or in one of its session threads."""
+    """Replies are valid in the home channel (or configured lab channel) and their threads."""
+    allowed_parents = {settings.discord_channel_id}
+    if settings.lab_channel_id is not None:
+        allowed_parents.add(settings.lab_channel_id)
     return (
         settings.test_mode
-        and (
-            channel_id == settings.discord_channel_id
-            or parent_channel_id == settings.discord_channel_id
-        )
+        and (channel_id in allowed_parents or parent_channel_id in allowed_parents)
         and user_id == settings.discord_allowed_user_id
     )
 
@@ -133,14 +135,46 @@ class SocraticHubAdapter:
         store: StateStore,
         pi_client: PiRpcClient,
         hub: HubClient,
+        *,
+        context_client: PersonalContextClient | None = None,
     ) -> None:
         self.settings = settings
         self.pi_client = pi_client
         self.hub = hub
+        self.context_client = context_client
+        self._context_provider = (
+            PersonalContextProvider(context_client)
+            if context_client is not None
+            else None
+        )
         self.operation_gate = OperationGate()
         self._messenger = HubConversationMessenger(hub)
         self._live_store = store
         self._test_store: StateStore | None = None
+        self.decisions_loop = (
+            DecisionsLoop(
+                context_client=context_client,
+                hub=hub,
+                owner_channel_id=settings.discord_channel_id,
+                decisions_forum_channel_id=settings.decisions_forum_channel_id,
+            )
+            if settings.decisions_loop_enabled and context_client is not None
+            else None
+        )
+        self.weekly_review_loop = (
+            WeeklyReviewLoop(
+                context_client=context_client,
+                hub=hub,
+                reviews_forum_channel_id=settings.reviews_forum_channel_id,
+                timezone_name=settings.reviews_timezone,
+            )
+            if (
+                settings.reviews_loop_enabled
+                and context_client is not None
+                and settings.reviews_forum_channel_id is not None
+            )
+            else None
+        )
         self._activate_store(store)
         self._stopping = False
         self._stop_event = asyncio.Event()
@@ -164,6 +198,7 @@ class SocraticHubAdapter:
             agent=self.pi_client,
             messenger=self._messenger,
             operation_gate=self.operation_gate,
+            context_provider=self._context_provider,
         )
         self.scheduler = (
             AutomaticScheduler(
@@ -176,6 +211,30 @@ class SocraticHubAdapter:
             if self.settings.automatic_scheduler_enabled
             else None
         )
+        testing = store is not self._live_store
+        if self.decisions_loop is not None:
+            owner_ch = (
+                self.settings.lab_channel_id
+                if testing and self.settings.lab_channel_id is not None
+                else self.settings.discord_channel_id
+            )
+            dec_forum = (
+                self.settings.lab_forum_channel_id
+                if testing and self.settings.lab_forum_channel_id is not None
+                else self.settings.decisions_forum_channel_id
+            )
+            self.decisions_loop.set_target_channels(
+                owner_channel_id=owner_ch,
+                decisions_forum_channel_id=dec_forum,
+            )
+        if self.weekly_review_loop is not None:
+            rev_forum = (
+                self.settings.lab_forum_channel_id
+                if testing and self.settings.lab_forum_channel_id is not None
+                else self.settings.reviews_forum_channel_id
+            )
+            if rev_forum is not None:
+                self.weekly_review_loop.set_target_channel(rev_forum)
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -213,18 +272,40 @@ class SocraticHubAdapter:
         self._stop_event.set()
         await self.pi_client.close()
         await self.hub.close()
+        if self.context_client is not None:
+            await self.context_client.close()
 
     async def run_scheduler(self) -> None:
-        if self.scheduler is None:
+        if (
+            self.scheduler is None
+            and self.decisions_loop is None
+            and self.weekly_review_loop is None
+        ):
             return
-        logger.info("Automatic scheduler loop started.")
+        logger.info("Background scheduler loop started.")
         while not self._stopping:
-            try:
-                await self.scheduler.tick(self._scheduler_clock())
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Automatic scheduler tick failed.")
+            now = self._scheduler_clock()
+            if self.scheduler is not None:
+                try:
+                    await self.scheduler.tick(now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Automatic scheduler tick failed.")
+            if self.decisions_loop is not None:
+                try:
+                    await self.decisions_loop.tick(now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Decisions loop tick failed.")
+            if self.weekly_review_loop is not None:
+                try:
+                    await self.weekly_review_loop.tick(now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Weekly review loop tick failed.")
             # Wake immediately on shutdown instead of sleeping through it.
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=60)
@@ -304,6 +385,16 @@ class SocraticHubAdapter:
             user_id=user_id,
             parent_channel_id=parent_channel_id,
         ):
+            return
+
+        if (
+            self.decisions_loop is not None
+            and self.decisions_loop.has_pending_draft(channel_id)
+        ):
+            try:
+                await self.decisions_loop.handle_draft_reply(channel_id, text)
+            except HubError:
+                logger.exception("Failed handling draft decision reply in %s.", channel_id)
             return
 
         conversation = self.store.get_active_conversation()
