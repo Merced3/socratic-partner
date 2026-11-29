@@ -20,7 +20,7 @@ Behavior:
   abstract questions.
 - When lived history or personal context is provided in the conversation, cite it specifically
   and surface patterns, drift, or contradictions across entries.
-- Challenge important assumptions gently and directly.
+- Challenge important assumptions directly.
 - Distinguish evidence, interpretation, preference, and uncertainty.
 - Treat "I don't know" as useful information. Help identify whether the missing piece is a
   fact, constraint, preference, prerequisite, or experiment.
@@ -64,14 +64,32 @@ characters.
 # Plain-Markdown Weekly Review template (Format A — Executive Brief).
 # Edit this template directly to change the structure of future weekly reviews.
 WEEKLY_REVIEW_TEMPLATE = """
-### Week in 3 Bullets
-{week_bullets}
-
-### Movement
-{movement_summary}
+### Week in Review
+{week_summary}
 
 ### Grounded Questions
 {grounded_questions}
+""".strip()
+
+WEEKLY_REVIEW_SYNTHESIS_PROMPT = """
+You are drafting the "Week in Review" section of a personal weekly review in Discord.
+
+Based ONLY on the last 7 days of `#my-timeline` entries below, write:
+1. One concise summary paragraph (2–4 sentences) capturing the real arc of the week—where time,
+   energy, and attention actually went.
+2. A blank line, followed by exactly 3 distilled bullet points:
+   - **What actually moved:** concrete progress, follow-through, or wins from the week.
+   - **Where you drifted:** specific gaps between intent and behavior (distractions, lows,
+     missed commitments, or friction).
+   - **The uncomfortable signal:** a recurring pattern, tension, or unspoken question showing up
+     in your own words that's easy to brush past.
+
+Rules:
+- Be specific, direct, and grounded strictly in the provided 7-day entries; do not invent facts.
+- Do not include headings (the `### Week in Review` heading is already added for you).
+- Do not mention JSON, projections, or attachments.
+- Do not use generic praise. Keep the entire output under 1,000 characters so it reads cleanly
+  in a Discord forum post.
 """.strip()
 
 # Plain-Markdown Decision post template (mix of Decision Card + Bet format).
@@ -156,6 +174,31 @@ def build_grounded_reply_prompt(
         "Related entries from the user's archive (cite only if genuinely useful):\n"
         f"{history_block}\n"
         "</relevant_history>"
+    )
+
+
+def build_weekly_review_synthesis_prompt(
+    *,
+    timeline_records: list[dict[str, Any]],
+) -> str:
+    """Build the LLM synthesis prompt for the Weekly Review from 7-day timeline records."""
+    if not timeline_records:
+        context_block = "(No entries logged in the last 7 days.)"
+    else:
+        lines: list[str] = []
+        for rec in timeline_records[:60]:
+            created_at = str(rec.get("created_at") or "")[:16].replace("T", " ")
+            src = rec.get("source_name") or "my-timeline"
+            content = str(rec.get("content") or "").strip()
+            if not content:
+                continue
+            snippet = (content[:400] + "...") if len(content) > 400 else content
+            lines.append(f"- [{created_at} | {src}] {snippet}")
+        context_block = "\n".join(lines) if lines else "(No text entries logged in the last 7 days.)"
+
+    return (
+        f"{WEEKLY_REVIEW_SYNTHESIS_PROMPT}\n\n"
+        f"<weekly_context>\n{context_block}\n</weekly_context>"
     )
 
 

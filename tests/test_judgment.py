@@ -352,9 +352,8 @@ async def test_weekly_review_loop_respects_america_chicago_sunday_noon() -> None
 
     assert len(created_posts) == 1
     body = created_posts[0]["text"]
-    assert "Shipped v0.8." in body
-    assert "Build durable tools." in body
-    assert "Adopt personal-context" in body
+    assert "### Week in Review" in body
+    assert "1 `#my-timeline` entries over the last 7 days." in body
     assert "### Grounded Questions" in body
     assert len(attachments) == 1
     assert attachments[0][0] == "weekly-review-context-2026-11-29.md"
@@ -503,3 +502,143 @@ def test_testing_toggle_routes_judgment_loops_to_lab_and_back(tmp_path: Path) ->
     assert adapter.decisions_loop._owner_channel_id == 111
     assert adapter.decisions_loop._decisions_forum_channel_id == 700
     assert adapter.weekly_review_loop._reviews_forum_channel_id == 800
+
+
+@pytest.mark.asyncio
+async def test_weekly_review_uses_llm_synthesizer_when_provided() -> None:
+    """WeeklyReviewLoop uses LLM synthesis for summary+bullets while keeping Movement and .md."""
+    posted_forums: list[dict[str, Any]] = []
+    posted_attachments: list[tuple[str, bytes]] = []
+    seen_prompts: list[str] = []
+
+    def ctx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/projections/time_digest":
+            return httpx.Response(200, json={"data": {"summary": "Heavy infra week."}})
+        if request.url.path == "/projections/current_mission":
+            return httpx.Response(200, json={"data": {"mission": "Ship Judgment loops."}})
+        if request.url.path == "/records":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "d-1",
+                            "source_name": "decisions",
+                            "thread_title": "Adopt Tailscale",
+                            "content": "Connected personal-context over Tailscale.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    def hub_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/forums/800/posts":
+            body = json.loads(request.content.decode())
+            posted_forums.append(body)
+            return httpx.Response(200, json={"id": "555"})
+        if request.url.path == "/messages/attachments":
+            posted_attachments.append(("attached", request.content))
+            return httpx.Response(200, json={"id": "556"})
+        return httpx.Response(404)
+
+    async def fake_synthesizer(prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return (
+            "This week centered on shipping infrastructure.\n\n"
+            "- **Infra:** Tailscale mesh connected.\n"
+            "- **Mission:** Stayed aligned with Judgment rollout.\n"
+            "- **Open loop:** Finalize LAB tuning."
+        )
+
+    ctx = PersonalContextClient(
+        "http://ctx:8200", "tok", transport=httpx.MockTransport(ctx_handler)
+    )
+    hub = HubClient("http://hub:8100", "tok", transport=httpx.MockTransport(hub_handler))
+    loop = WeeklyReviewLoop(
+        context_client=ctx,
+        hub=hub,
+        reviews_forum_channel_id=800,
+        timezone_name="America/Chicago",
+        synthesizer=fake_synthesizer,
+    )
+
+    try:
+        # Sunday 2026-11-29 19:00 UTC = 13:00 CST
+        result = await loop.tick(datetime(2026, 11, 29, 19, 0, tzinfo=UTC))
+    finally:
+        await ctx.close()
+        await hub.close()
+
+    assert result.posted is True
+    assert result.degraded is False
+    assert len(seen_prompts) == 1
+    assert "Connected personal-context over Tailscale." in seen_prompts[0]
+    assert len(posted_forums) == 1
+    body = posted_forums[0]["text"]
+    assert "### Week in Review" in body
+    assert "This week centered on shipping infrastructure." in body
+    assert "- **Infra:** Tailscale mesh connected." in body
+    assert "### Grounded Questions" in body
+    assert len(posted_attachments) == 1
+
+
+@pytest.mark.asyncio
+async def test_weekly_review_falls_back_when_synthesizer_fails() -> None:
+    """If LLM synthesis raises, WeeklyReviewLoop degrades gracefully to deterministic bullets."""
+    posted_forums: list[dict[str, Any]] = []
+
+    def ctx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/projections/time_digest":
+            return httpx.Response(200, json={"data": {"summary": "Fallback digest."}})
+        if request.url.path == "/projections/current_mission":
+            return httpx.Response(200, json={"data": {"mission": "Fallback mission."}})
+        if request.url.path == "/records":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "t-1",
+                            "source_name": "my-timeline",
+                            "created_at": "2026-11-27T12:00:00Z",
+                            "content": "Finished LAB testing.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    def hub_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/forums/800/posts":
+            posted_forums.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"id": "557"})
+        if request.url.path == "/messages/attachments":
+            return httpx.Response(200, json={"id": "558"})
+        return httpx.Response(404)
+
+    async def failing_synthesizer(prompt: str) -> str:
+        raise RuntimeError("LLM timeout")
+
+    ctx = PersonalContextClient(
+        "http://ctx:8200", "tok", transport=httpx.MockTransport(ctx_handler)
+    )
+    hub = HubClient("http://hub:8100", "tok", transport=httpx.MockTransport(hub_handler))
+    loop = WeeklyReviewLoop(
+        context_client=ctx,
+        hub=hub,
+        reviews_forum_channel_id=800,
+        timezone_name="America/Chicago",
+        synthesizer=failing_synthesizer,
+    )
+
+    try:
+        result = await loop.tick(datetime(2026, 11, 29, 19, 0, tzinfo=UTC))
+    finally:
+        await ctx.close()
+        await hub.close()
+
+    assert result.posted is True
+    assert result.degraded is True
+    assert len(posted_forums) == 1
+    assert "1 `#my-timeline` entries over the last 7 days." in posted_forums[0]["text"]

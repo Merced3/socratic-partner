@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -21,9 +22,14 @@ from .prompts import (
     DECISION_COMMANDS_MESSAGE,
     DECISION_TEMPLATE,
     WEEKLY_REVIEW_TEMPLATE,
+    build_weekly_review_synthesis_prompt,
 )
 
 logger = logging.getLogger(__name__)
+
+# Easy-to-edit Weekly Review input scope: start simple with 7 days of #my-timeline.
+WEEKLY_REVIEW_SOURCES: tuple[str, ...] = ("my-timeline",)
+WEEKLY_REVIEW_WINDOW_DAYS = 7
 
 _DECISION_SIGNAL_RE = re.compile(
     r"\b("
@@ -318,11 +324,13 @@ class WeeklyReviewLoop:
         hub: HubClient,
         reviews_forum_channel_id: int,
         timezone_name: str = "America/Chicago",
+        synthesizer: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         self._context = context_client
         self._hub = hub
         self._reviews_forum_channel_id = reviews_forum_channel_id
         self._tz = ZoneInfo(timezone_name)
+        self._synthesizer = synthesizer
         self._posted_weeks: set[tuple[int, int]] = set()
 
     def set_target_channel(self, reviews_forum_channel_id: int) -> None:
@@ -351,32 +359,41 @@ class WeeklyReviewLoop:
         week_key = (iso.year, iso.week)
 
         degraded = False
-        time_digest = await self._safe_projection("time_digest", params={"days": 7})
-        current_mission = await self._safe_projection("current_mission")
-        if time_digest is None and current_mission is None:
-            degraded = True
-
-        since_iso = (now_utc - timedelta(days=7)).isoformat()
-        moved_records: list[dict[str, Any]] = []
+        since_iso = (now_utc - timedelta(days=WEEKLY_REVIEW_WINDOW_DAYS)).isoformat()
+        timeline_records: list[dict[str, Any]] = []
         try:
             resp = await self._context.get_records(
-                sources=["decisions", "beliefs", "questions"],
+                sources=list(WEEKLY_REVIEW_SOURCES),
                 since=since_iso,
-                limit=50,
+                limit=100,
             )
-            moved_records = [
-                item for item in (resp.get("items") or []) if isinstance(item, dict)
+            timeline_records = [
+                item
+                for item in (resp.get("items") or [])
+                if isinstance(item, dict) and not item.get("deleted")
             ]
         except PersonalContextError as exc:
-            logger.warning("Weekly review moved-records fetch unavailable: %s", exc)
+            logger.warning("Weekly review records fetch unavailable: %s", exc)
             degraded = True
+
+        synthesized_summary: str | None = None
+        if self._synthesizer is not None and timeline_records:
+            synthesis_prompt = build_weekly_review_synthesis_prompt(
+                timeline_records=timeline_records,
+            )
+            try:
+                raw_summary = (await self._synthesizer(synthesis_prompt)).strip()
+                if raw_summary:
+                    synthesized_summary = raw_summary
+            except Exception as exc:
+                logger.warning("Weekly review LLM synthesis failed; falling back: %s", exc)
+                degraded = True
 
         title = _format_week_range_title(local_now.date())
         body = _format_weekly_review_draft(
             local_date=local_now.date(),
-            time_digest=time_digest,
-            current_mission=current_mission,
-            moved_records=moved_records,
+            timeline_records=timeline_records,
+            synthesized_summary=synthesized_summary,
         )
 
         try:
@@ -394,14 +411,14 @@ class WeeklyReviewLoop:
         post_id = int(raw_id) if raw_id is not None and str(raw_id).isdigit() else None
 
         if post_id is not None:
+            sources_label = ", ".join(WEEKLY_REVIEW_SOURCES)
             debug_bytes = _build_context_md(
                 heading=f"{title} — Raw Context Dump",
                 sections=[
-                    ("Current Mission (`GET /projections/current_mission`)", current_mission),
-                    ("7-Day Time Digest (`GET /projections/time_digest?days=7`)", time_digest),
                     (
-                        f"Moved Decisions, Beliefs & Questions ({len(moved_records)} records)",
-                        moved_records,
+                        f"Last {WEEKLY_REVIEW_WINDOW_DAYS} Days ({sources_label}, "
+                        f"{len(timeline_records)} records, since {since_iso})",
+                        timeline_records,
                     ),
                 ],
             )
@@ -619,64 +636,29 @@ def _format_week_range_title(end_date: date) -> str:
 def _format_weekly_review_draft(
     *,
     local_date: date,
-    time_digest: dict[str, Any] | None,
-    current_mission: dict[str, Any] | None,
-    moved_records: list[dict[str, Any]],
+    timeline_records: list[dict[str, Any]],
+    synthesized_summary: str | None = None,
 ) -> str:
-    bullets: list[str] = []
-    if time_digest is not None:
-        bullets.append(f"- **Activity:** {_extract_short_summary(time_digest, max_chars=220)}")
+    if synthesized_summary:
+        week_summary = synthesized_summary
+    elif timeline_records:
+        week_summary = (
+            f"- **Entries logged:** {len(timeline_records)} `#my-timeline` entries over the "
+            "last 7 days.\n"
+            "- **Raw context:** See the attached `.md` file in the comment below for the full "
+            "7-day log."
+        )
     else:
-        bullets.append("- **Activity:** _(7-day digest unavailable)_")
-
-    if current_mission is not None:
-        mission_text = _extract_short_summary(current_mission, max_chars=220)
-        bullets.append(f"- **Mission anchor:** {mission_text}")
-    else:
-        bullets.append("- **Mission anchor:** _(mission projection unavailable)_")
-
-    bullets.append(
-        "- **Raw context:** See the attached `.md` file in the comment below for the full "
-        "preprocessed history."
-    )
-
-    by_source: dict[str, list[str]] = {"decisions": [], "beliefs": [], "questions": []}
-    for rec in moved_records:
-        src = str(rec.get("source_name") or "").strip().lower()
-        if src not in by_source:
-            continue
-        title = str(rec.get("thread_title") or "").strip()
-        if not title:
-            title = str(rec.get("content") or "").strip().splitlines()[0][:60]
-        if title and title not in by_source[src]:
-            by_source[src].append(title)
-
-    movement_lines: list[str] = []
-    source_groups = (
-        ("Decisions", "decisions"),
-        ("Beliefs", "beliefs"),
-        ("Questions", "questions"),
-    )
-    for label, key in source_groups:
-        titles = by_source[key]
-        if titles:
-            shown = ", ".join(f"*{t}*" for t in titles[:3])
-            extra = f" (+{len(titles) - 3} more)" if len(titles) > 3 else ""
-            movement_lines.append(f"- **{label} ({len(titles)}):** {shown}{extra}")
-        else:
-            movement_lines.append(f"- **{label} (0):** none logged")
+        week_summary = "- _(No `#my-timeline` entries available for the last 7 days.)_"
 
     questions = (
-        "1. Where did your actual time this week align with your mission—and where did it "
-        "quietly drift?\n"
-        "2. Which unspoken decision or open loop from this week deserves a clear call before "
-        "next Sunday?\n"
+        "1. Looking at where your time and energy actually went this week, what stands out most?\n"
+        "2. Which recurring friction or unspoken decision from this week deserves a clear call?\n"
         "3. What is the single highest-leverage adjustment for the coming week?"
     )
 
     return WEEKLY_REVIEW_TEMPLATE.format(
-        week_bullets="\n".join(bullets),
-        movement_summary="\n".join(movement_lines),
+        week_summary=week_summary,
         grounded_questions=questions,
     )
 

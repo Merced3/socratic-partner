@@ -1,7 +1,7 @@
 # Session: Judgment LAB Tuning, Live Approval Verification & Production Cutover
 
-**Date:** *(filled in when session starts)*
-**Status:** `not-started`
+**Date:** 2026-11-27 (continued 2026-11-28)
+**Status:** `in-progress`
 
 ## Original Prompt (DO NOT EDIT — preserved for auditability)
 
@@ -33,10 +33,14 @@
 ## Session Log (Agent-Maintained)
 
 ### Status & What Changed
-- (not started)
+- Implemented LLM synthesis for `WeeklyReviewLoop` (`src/socratic_partner/prompts.py`, `src/socratic_partner/judgment.py`, `src/socratic_partner/hub_adapter.py`) using an ephemeral `PiRpcClient` session with graceful fallback, plus 2 new unit tests (`158 passed, 1 skipped`).
+- Synced updated files into the running LAB container and triggered a live Weekly Review into the LAB forum (`Weekly Review — Nov 22–29, 2026`, post `1576397252912746517`).
+- Simplified `WeeklyReviewLoop` (`src/socratic_partner/judgment.py`, `src/socratic_partner/prompts.py`) to strictly 7 days of `#my-timeline` (`WEEKLY_REVIEW_SOURCES = ("my-timeline",)`, `WEEKLY_REVIEW_WINDOW_DAYS = 7`) with 3 sharper bullet lenses (`What actually moved`, `Where you drifted`, `The uncomfortable signal`) and a clean 7-day `.md` context attachment.
+- Verified live in LAB forum (`Weekly Review — Nov 22–29, 2026`, post `1576446143695425587`, `degraded=False`) — owner approved the baseline format and tone. Step 1 (Weekly Reviews) is complete.
 
 ### Decisions & Why
--
+- **Start Weekly Reviews simple (strictly 7 days of `#my-timeline`):** Giving the LLM too many sources before establishing a clear baseline of what a Weekly Review should be adds noise. We will simplify the Weekly Review input to strictly 7 days of `#my-timeline` once `personal-context` is fixed, then iterate from that baseline.
+- **Fix root data bugs in `personal-context`, not in `socratic-partner`:** `time_digest?days=7` ignoring `days` and deleted messages leaking into projections are `personal-context` responsibilities; split into `personal-context` session `06`.
 
 ### Intentional Weirdness
 -
@@ -45,4 +49,6 @@
 -
 
 ### Verification
--
+- `socratic-partner`: `.venv/Scripts/pytest -q` → `158 passed, 1 skipped`.
+- `personal-context` Session `06` + `discord-hub` archive fixes deployed and verified live.
+- Live LAB Weekly Review (`1576446143695425587`) posted with 7-day `#my-timeline` synthesis and approved by owner.

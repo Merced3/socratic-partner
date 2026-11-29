@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from . import __version__
 from .application import (
@@ -33,6 +34,7 @@ from .hub_client import HubClient, HubError
 from .judgment import DecisionsLoop, WeeklyReviewLoop
 from .operation_gate import OperationGate, OperationLease
 from .pi_rpc import PiRpcClient, PiRpcError, PiRunResult
+from .prompts import SYSTEM_PROMPT
 from .scheduler import AutomaticScheduler
 from .store import ApplicationState, ConversationStatus, StateStore
 
@@ -167,6 +169,7 @@ class SocraticHubAdapter:
                 hub=hub,
                 reviews_forum_channel_id=settings.reviews_forum_channel_id,
                 timezone_name=settings.reviews_timezone,
+                synthesizer=self._synthesize_weekly_review,
             )
             if (
                 settings.reviews_loop_enabled
@@ -179,6 +182,23 @@ class SocraticHubAdapter:
         self._stopping = False
         self._stop_event = asyncio.Event()
         self._scheduler_clock = lambda: datetime.now(UTC)
+
+    async def _synthesize_weekly_review(self, prompt: str) -> str:
+        """Run a one-shot ephemeral Pi session for Weekly Review synthesis."""
+        ephemeral = PiRpcClient(
+            executable=self.settings.pi_executable,
+            working_directory=Path.cwd().resolve(),
+            session_directory=self.settings.pi_session_directory.resolve(),
+            session_file=None,
+            model=self.settings.pi_model,
+            system_prompt=SYSTEM_PROMPT,
+            timeout_seconds=self.settings.pi_timeout_seconds,
+        )
+        try:
+            result = await ephemeral.prompt(prompt)
+            return result.text
+        finally:
+            await ephemeral.close()
 
     @property
     def testing_active(self) -> bool:
