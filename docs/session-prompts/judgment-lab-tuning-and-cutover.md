@@ -49,10 +49,16 @@
 - **V1 Decisions on-demand via `/decisions`:** Replaced noisy regex with once-daily skip-when-idle LLM extraction and kept `SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false` by default so the owner controls LLM spend via `/decisions enabled:true|false`.
 
 ### Intentional Weirdness
--
+- **Weekly Reviews intentionally consume strictly 7 days of `#my-timeline` (`WEEKLY_REVIEW_SOURCES = ("my-timeline",)`):** Rather than feeding every channel/projection at once, we deliberately started with a minimal, high-signal baseline so the owner can evaluate what a Weekly Review should actually be before expanding sources.
+- **`DecisionsLoop` is always instantiated when `personal-context` is configured, but starts paused (`SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false`):** This allows zero-cost idle operation while letting the owner toggle V1 Decisions on/off in bursts via `/decisions enabled:true|false` until V2 (Salience Queue) is built.
+- **`SOCRATIC_PARTNER_LAB_CHANNEL_ID` (`#lab-text`) is registered with `discord-hub` alongside `#reflection`:** Required so `discord-hub` forwards inbound replies inside `#lab-text` draft threads back to Socrates during `/testing` mode.
+- **Ephemeral `PiRpcClient` per synthesis/extraction call:** `WeeklyReviewLoop` and `DecisionsLoop` spawn a short-lived `PiRpcClient` (closed in `finally`) instead of reusing `self.pi_client`, so background judgment loops never pollute or block an active `#reflection` conversation session.
 
 ### Discoveries / Open Questions
--
+- **Cross-project dependency uncovered during LAB testing:** Testing Weekly Reviews surfaced three upstream data-quality bugs (`time_digest?days=7` returning 30 days, deleted messages leaking into projections/records, and blank `content` on image/attachment-only messages). Rather than papering over them in `socratic-partner`, they were resolved cleanly at the right ownership boundaries in `discord-hub` (`archive-deletes-reconcile-and-message-types.md`) and `personal-context` (`06-projection-window-deletes-and-content-fixes.md`).
+- **Regex decision detection is too noisy in practice:** `_DECISION_SIGNAL_RE` matched mundane narration like *"I'm going to go to my car and start Ubering"*; replacing it with a once-daily skip-when-idle LLM pass immediately eliminated false positives and pre-filled draft fields.
+- **`discord-hub` immediate command responses require `"text"` (not `"content"`):** Using `"content"` caused Discord to render `(no response)` on `/decisions`.
+- **VPS container image note:** The live container currently runs `automations-socratic-partner:lab` with the latest `prompts.py`, `judgment.py`, and `hub_adapter.py` synced in; the next standard GHCR image build/deploy from `main` will bake these into a clean release image.
 
 ### Verification
 - `socratic-partner`: `.venv/Scripts/pytest -q` → `159 passed, 1 skipped`.
