@@ -255,7 +255,7 @@ async def test_decisions_loop_proposes_draft_to_owner_and_bumps_due_pending() ->
     assert hub_posts[2][1]["filename"].endswith(".md")
     assert hub_posts[3][0] == "/messages"
     assert hub_posts[3][1]["channel_id"] == 5555
-    assert "Nothing has been posted to `📁decisions`" in hub_posts[3][1]["text"]
+    assert "This has not been posted to `📁decisions`" in hub_posts[3][1]["text"]
     assert hub_posts[4][0] == "/messages"
     assert hub_posts[4][1]["channel_id"] == 9001
     assert "What actually happened vs. what you predicted?" in hub_posts[4][1]["text"]
@@ -642,3 +642,102 @@ async def test_weekly_review_falls_back_when_synthesizer_fails() -> None:
     assert result.degraded is True
     assert len(posted_forums) == 1
     assert "1 `#my-timeline` entries over the last 7 days." in posted_forums[0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_decisions_loop_llm_extractor_and_enabled_toggle() -> None:
+    """Verify V1 LLM extraction, once-daily cadence, and runtime on/off toggle."""
+    created_threads: list[str] = []
+    posted_messages: list[str] = []
+    llm_calls: list[str] = []
+
+    def ctx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/records":
+            if "my-timeline" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "rec-1",
+                                "source_name": "my-timeline",
+                                "created_at": "2026-11-28T14:00:00Z",
+                                "content": "Canceled Orangetheory to afford a personal trainer.",
+                            },
+                            {
+                                "id": "rec-2",
+                                "source_name": "my-timeline",
+                                "created_at": "2026-11-28T15:00:00Z",
+                                "content": "I'm going to go to my car and start Ubering.",
+                            },
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/projections/open_decisions":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(404)
+
+    def hub_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/threads"):
+            created_threads.append(json.loads(request.content.decode())["name"])
+            return httpx.Response(200, json={"id": "901"})
+        if request.url.path.endswith("/messages"):
+            posted_messages.append(json.loads(request.content.decode())["text"])
+            return httpx.Response(200, json={"id": "902"})
+        if request.url.path == "/messages/attachments":
+            return httpx.Response(200, json={"id": "903"})
+        return httpx.Response(404)
+
+    async def fake_extractor(prompt: str) -> str:
+        llm_calls.append(prompt)
+        return json.dumps(
+            [
+                {
+                    "source_record_id": "rec-1",
+                    "title": "Cancel Orangetheory for Personal Trainer",
+                    "choice": "Canceled Orangetheory membership to fund a 1-on-1 trainer.",
+                    "why": "Tighter budget and expecting better results with a trainer.",
+                    "expected_outcome": "Stronger measurable fitness progress over 30 days.",
+                    "disprove": "Missing trainer sessions or no measurable change after 4 weeks.",
+                }
+            ]
+        )
+
+    ctx = PersonalContextClient(
+        "http://ctx:8200", "tok", transport=httpx.MockTransport(ctx_handler)
+    )
+    hub = HubClient("http://hub:8100", "tok", transport=httpx.MockTransport(hub_handler))
+    loop = DecisionsLoop(
+        context_client=ctx,
+        hub=hub,
+        owner_channel_id=999,
+        decisions_forum_channel_id=998,
+        interval_hours=24,
+        enabled=False,
+        extractor=fake_extractor,
+    )
+
+    try:
+        t0 = datetime(2026, 11, 28, 18, 0, tzinfo=UTC)
+        # Paused -> zero LLM calls, zero threads.
+        r0 = await loop.tick(t0)
+        assert r0.drafts_sent == ()
+        assert len(llm_calls) == 0
+
+        # Enable -> runs immediately on next tick.
+        loop.set_enabled(True)
+        r1 = await loop.tick(t0)
+        assert len(r1.drafts_sent) == 1
+        assert len(llm_calls) == 1
+        assert r1.drafts_sent[0].title == "Cancel Orangetheory for Personal Trainer"
+        assert "Missing trainer sessions" in posted_messages[0]
+        assert len(created_threads) == 1
+
+        # 2 hours later -> within 24h interval, skips scan (zero extra LLM calls).
+        r2 = await loop.tick(datetime(2026, 11, 28, 20, 0, tzinfo=UTC))
+        assert r2.drafts_sent == ()
+        assert len(llm_calls) == 1
+    finally:
+        await ctx.close()
+        await hub.close()

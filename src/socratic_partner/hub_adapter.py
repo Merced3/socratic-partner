@@ -159,8 +159,10 @@ class SocraticHubAdapter:
                 hub=hub,
                 owner_channel_id=settings.discord_channel_id,
                 decisions_forum_channel_id=settings.decisions_forum_channel_id,
+                enabled=settings.decisions_loop_enabled,
+                extractor=self._synthesize_weekly_review,
             )
-            if settings.decisions_loop_enabled and context_client is not None
+            if context_client is not None
             else None
         )
         self.weekly_review_loop = (
@@ -269,19 +271,30 @@ class SocraticHubAdapter:
             for entry in registrations
             if (channel_id := _safe_int(entry.get("channel_id"))) is not None
         }
-        registration = registered.get(self.settings.discord_channel_id)
-        if registration is not None and registration.get("allow_thread_deletion") is not True:
-            await self.hub.deregister_channel(self.settings.discord_channel_id)
-            registration = None
-        if registration is None:
-            await self.hub.register_channel(
-                self.settings.discord_channel_id,
-                self.settings.callback_url,
-                display_name="Socrates",
-                avatar_url=self.settings.avatar_url,
-                allow_thread_deletion=True,
-            )
-            logger.info("Registered the home channel with discord-hub.")
+        channels_to_register = [self.settings.discord_channel_id]
+        if (
+            self.settings.lab_channel_id is not None
+            and self.settings.lab_channel_id not in channels_to_register
+        ):
+            channels_to_register.append(self.settings.lab_channel_id)
+
+        for target_channel_id in channels_to_register:
+            registration = registered.get(target_channel_id)
+            if (
+                registration is not None
+                and registration.get("allow_thread_deletion") is not True
+            ):
+                await self.hub.deregister_channel(target_channel_id)
+                registration = None
+            if registration is None:
+                await self.hub.register_channel(
+                    target_channel_id,
+                    self.settings.callback_url,
+                    display_name="Socrates",
+                    avatar_url=self.settings.avatar_url,
+                    allow_thread_deletion=True,
+                )
+                logger.info("Registered channel %s with discord-hub.", target_channel_id)
         result = await self.hub.put_commands(
             self.settings.callback_url, self._command_declarations()
         )
@@ -617,6 +630,39 @@ class SocraticHubAdapter:
             "ephemeral": True,
         }
 
+    async def _immediate_decisions(self, payload: dict) -> dict:
+        if self.decisions_loop is None:
+            return {
+                "text": (
+                    "Decisions loop is unavailable because `personal-context` is not configured."
+                ),
+                "ephemeral": True,
+            }
+        enabled = bool(payload["options"]["enabled"])
+        self.decisions_loop.set_enabled(enabled)
+        mode_note = (
+            "LAB channels (`#lab-text` → `lab-forum`)"
+            if self.testing_active
+            else "production channels (`#reflection` → `📁decisions`)"
+        )
+        if enabled:
+            return {
+                "text": (
+                    f"**Decisions loop enabled** (once-daily LLM scan, skips when idle).\n"
+                    f"Routing to {mode_note}. Next scan will run within 60 seconds.\n"
+                    "Run `/decisions enabled:false` anytime to pause it."
+                ),
+                "ephemeral": True,
+            }
+        return {
+            "text": (
+                "**Decisions loop paused** — zero automatic scans or LLM calls will run "
+                "until you re-enable it with `/decisions enabled:true`.\n"
+                "(Any already-open draft threads still accept edits and `approve`.)"
+            ),
+            "ephemeral": True,
+        }
+
     async def _immediate_pause(self, payload: dict) -> dict:
         state = self.store.pause()
         return {
@@ -944,6 +990,18 @@ class SocraticHubAdapter:
                     {
                         "name": "enabled",
                         "description": "true = isolated test store, false = live store.",
+                        "type": "boolean",
+                        "required": True,
+                    }
+                ],
+            },
+            {
+                "name": "decisions",
+                "description": "Turn the daily unspoken-decisions scanner on or off.",
+                "options": [
+                    {
+                        "name": "enabled",
+                        "description": "true = enable daily scan, false = pause (zero LLM cost).",
                         "type": "boolean",
                         "required": True,
                     }

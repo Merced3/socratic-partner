@@ -22,6 +22,7 @@ from .prompts import (
     DECISION_COMMANDS_MESSAGE,
     DECISION_TEMPLATE,
     WEEKLY_REVIEW_TEMPLATE,
+    build_decisions_extraction_prompt,
     build_weekly_review_synthesis_prompt,
 )
 
@@ -50,6 +51,7 @@ class DraftedDecision:
     why: str
     expected_outcome: str
     check_back_date: str
+    disprove: str = "(Edit: what signal would tell you this call was wrong?)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +71,11 @@ class DecisionsLoop:
         hub: HubClient,
         owner_channel_id: int,
         decisions_forum_channel_id: int | None = None,
-        lookback_hours: int = 48,
+        lookback_hours: int = 72,
         default_check_back_days: int = 14,
+        interval_hours: int = 24,
+        enabled: bool = True,
+        extractor: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         self._context = context_client
         self._hub = hub
@@ -78,11 +83,26 @@ class DecisionsLoop:
         self._decisions_forum_channel_id = decisions_forum_channel_id
         self._lookback_hours = lookback_hours
         self._default_check_back_days = default_check_back_days
+        self._interval_hours = interval_hours
+        self._enabled = enabled
+        self._extractor = extractor
+        self._last_scan_at: datetime | None = None
         self._proposed_record_ids: set[str] = set()
         self._bumped_post_ids: set[int] = set()
         self._pending_drafts: dict[int, DraftedDecision] = {}
         self._pending_sources: dict[int, dict[str, Any]] = {}
         self._pending_edit_notes: dict[int, list[str]] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Toggle automatic scanning on/off at runtime (e.g. via /decisions)."""
+        self._enabled = enabled
+        if enabled:
+            # Allow the next tick to scan immediately when re-enabled.
+            self._last_scan_at = None
 
     def has_pending_draft(self, thread_id: int) -> bool:
         return thread_id in self._pending_drafts
@@ -183,15 +203,20 @@ class DecisionsLoop:
     async def tick(self, now: datetime) -> DecisionsTickResult:
         """Run one bounded decisions check: unspoken drafts + due check-back bumps."""
         now_utc = _require_utc(now)
+        if not self._enabled:
+            return DecisionsTickResult()
+
         degraded = False
         drafts_sent: list[DraftedDecision] = []
         bumped_post_ids: list[int] = []
 
-        try:
-            drafts_sent = await self._detect_and_propose_unspoken_decisions(now_utc)
-        except (PersonalContextError, HubError) as exc:
-            logger.warning("Decisions unspoken-detection degraded: %s", exc)
-            degraded = True
+        if self._scan_is_due(now_utc):
+            try:
+                drafts_sent = await self._detect_and_propose_unspoken_decisions(now_utc)
+                self._last_scan_at = now_utc
+            except (PersonalContextError, HubError) as exc:
+                logger.warning("Decisions unspoken-detection degraded: %s", exc)
+                degraded = True
 
         try:
             bumped_post_ids = await self._bump_due_pending_decisions(now_utc)
@@ -204,6 +229,13 @@ class DecisionsLoop:
             bumped_post_ids=tuple(bumped_post_ids),
             degraded=degraded,
         )
+
+    def _scan_is_due(self, now_utc: datetime) -> bool:
+        if self._last_scan_at is None:
+            return True
+        if self._interval_hours <= 0:
+            return True
+        return (now_utc - self._last_scan_at) >= timedelta(hours=self._interval_hours)
 
     async def _detect_and_propose_unspoken_decisions(
         self, now_utc: datetime
@@ -218,7 +250,18 @@ class DecisionsLoop:
             sources=["decisions"], since=since_decisions, limit=50
         )
 
-        timeline_items = timeline_resp.get("items") or []
+        timeline_items = [
+            item
+            for item in (timeline_resp.get("items") or [])
+            if isinstance(item, dict)
+            and not item.get("deleted")
+            and str(item.get("id") or "").strip()
+            and str(item.get("content") or "").strip()
+            and str(item.get("id") or "").strip() not in self._proposed_record_ids
+        ]
+        if not timeline_items:
+            return []
+
         decision_items = decisions_resp.get("items") or []
         existing_texts = [
             f"{item.get('thread_title') or ''} {item.get('content') or ''}".lower()
@@ -226,26 +269,49 @@ class DecisionsLoop:
             if isinstance(item, dict)
         ]
 
-        sent: list[DraftedDecision] = []
-        for item in timeline_items:
-            if not isinstance(item, dict) or item.get("deleted"):
-                continue
-            record_id = str(item.get("id") or "").strip()
-            content = str(item.get("content") or "").strip()
-            if not record_id or not content or record_id in self._proposed_record_ids:
-                continue
-            if not _DECISION_SIGNAL_RE.search(content):
-                continue
-            if _looks_already_logged(content, existing_texts):
-                continue
-
-            draft = _build_decision_draft(
-                record_id=record_id,
-                content=content,
-                now_utc=now_utc,
-                check_back_days=self._default_check_back_days,
+        candidates: list[tuple[DraftedDecision, dict[str, Any]]] = []
+        if self._extractor is not None:
+            existing_titles = [
+                str(item.get("thread_title") or item.get("content") or "").strip()[:100]
+                for item in decision_items
+                if isinstance(item, dict)
+            ]
+            prompt = build_decisions_extraction_prompt(
+                timeline_records=timeline_items,
+                existing_decision_titles=[t for t in existing_titles if t],
             )
-            # Never silently post to 📁decisions — open a 3-message draft thread in #reflection:
+            try:
+                raw_json = await self._extractor(prompt)
+                candidates = _parse_extracted_decisions(
+                    raw_json,
+                    records_by_id={str(it["id"]).strip(): it for it in timeline_items},
+                    now_utc=now_utc,
+                    check_back_days=self._default_check_back_days,
+                )
+            except Exception as exc:
+                logger.warning("Decisions LLM extraction failed: %s", exc)
+                return []
+        else:
+            for item in timeline_items:
+                record_id = str(item["id"]).strip()
+                content = str(item["content"]).strip()
+                if not _DECISION_SIGNAL_RE.search(content):
+                    continue
+                if _looks_already_logged(content, existing_texts):
+                    continue
+                draft = _build_decision_draft(
+                    record_id=record_id,
+                    content=content,
+                    now_utc=now_utc,
+                    check_back_days=self._default_check_back_days,
+                )
+                candidates.append((draft, item))
+
+        sent: list[DraftedDecision] = []
+        for draft, item in candidates:
+            if draft.record_id in self._proposed_record_ids:
+                continue
+            # Never silently post to 📁decisions — open a 3-message draft thread:
             # 1) Exact Title + Body preview, 2) Agnostic .md context attachment, 3) Commands sheet.
             thread_name = f"Draft Decision: {draft.title}"[:95]
             thread = await self._hub.create_thread(self._owner_channel_id, thread_name)
@@ -257,7 +323,7 @@ class DecisionsLoop:
             )
             await self._best_effort_attach(
                 thread_id,
-                filename=_safe_md_filename("decision-context", record_id),
+                filename=_safe_md_filename("decision-context", draft.record_id),
                 content=context_bytes,
                 text="Source context for this draft:",
             )
@@ -265,7 +331,7 @@ class DecisionsLoop:
             self._pending_drafts[thread_id] = draft
             self._pending_sources[thread_id] = item
             self._pending_edit_notes[thread_id] = []
-            self._proposed_record_ids.add(record_id)
+            self._proposed_record_ids.add(draft.record_id)
             sent.append(draft)
 
         return sent
@@ -498,9 +564,68 @@ def _format_final_decision_post(draft: DraftedDecision) -> str:
         choice=draft.choice,
         why=draft.why,
         expected_outcome=draft.expected_outcome,
-        disprove="(Edit: what signal would tell you this call was wrong?)",
+        disprove=draft.disprove,
         check_back_date=draft.check_back_date,
     )
+
+
+def _parse_extracted_decisions(
+    raw_text: str,
+    *,
+    records_by_id: dict[str, dict[str, Any]],
+    now_utc: datetime,
+    check_back_days: int,
+) -> list[tuple[DraftedDecision, dict[str, Any]]]:
+    """Parse the LLM JSON array of consequential unspoken decisions."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start == -1 or end == -1 or end <= start:
+            return []
+        parsed = json.loads(cleaned[start : end + 1])
+
+    if not isinstance(parsed, list):
+        return []
+
+    check_back = (now_utc.date() + timedelta(days=check_back_days)).isoformat()
+    results: list[tuple[DraftedDecision, dict[str, Any]]] = []
+    for entry in parsed[:2]:
+        if not isinstance(entry, dict):
+            continue
+        rec_id = str(entry.get("source_record_id") or "").strip()
+        source_rec = records_by_id.get(rec_id)
+        if source_rec is None:
+            continue
+        title = str(entry.get("title") or "").strip()[:72]
+        choice = str(entry.get("choice") or "").strip()
+        if not title or not choice:
+            continue
+        why = str(entry.get("why") or "").strip() or (
+            "(Edit: what made this the right call right now?)"
+        )
+        outcome = str(entry.get("expected_outcome") or "").strip() or (
+            "(Edit: what do you expect to happen if this goes well?)"
+        )
+        disprove = str(entry.get("disprove") or "").strip() or (
+            "(Edit: what signal would tell you this call was wrong?)"
+        )
+        draft = DraftedDecision(
+            record_id=rec_id,
+            title=title,
+            choice=choice,
+            why=why,
+            expected_outcome=outcome,
+            check_back_date=check_back,
+            disprove=disprove,
+        )
+        results.append((draft, source_rec))
+    return results
 
 
 def _build_context_md(
@@ -528,6 +653,7 @@ def _apply_draft_edits(draft: DraftedDecision, text: str) -> DraftedDecision:
     why = draft.why
     expected_outcome = draft.expected_outcome
     check_back_date = draft.check_back_date
+    disprove = draft.disprove
     matched_field = False
 
     for line in text.splitlines():
@@ -551,6 +677,9 @@ def _apply_draft_edits(draft: DraftedDecision, text: str) -> DraftedDecision:
         elif key_norm in {"outcome", "expected outcome", "expected_outcome"}:
             expected_outcome = val
             matched_field = True
+        elif key_norm in {"disprove", "wrong", "what could prove this wrong"}:
+            disprove = val
+            matched_field = True
         elif key_norm in {"check-back", "check-back date", "check_back_date", "date"}:
             check_back_date = val
             matched_field = True
@@ -565,6 +694,7 @@ def _apply_draft_edits(draft: DraftedDecision, text: str) -> DraftedDecision:
         why=why,
         expected_outcome=expected_outcome,
         check_back_date=check_back_date,
+        disprove=disprove,
     )
 
 

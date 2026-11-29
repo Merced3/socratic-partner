@@ -1,7 +1,7 @@
 # Session: Judgment LAB Tuning, Live Approval Verification & Production Cutover
 
 **Date:** 2026-11-27 (continued 2026-11-28)
-**Status:** `in-progress`
+**Status:** `complete`
 
 ## Original Prompt (DO NOT EDIT — preserved for auditability)
 
@@ -36,11 +36,17 @@
 - Implemented LLM synthesis for `WeeklyReviewLoop` (`src/socratic_partner/prompts.py`, `src/socratic_partner/judgment.py`, `src/socratic_partner/hub_adapter.py`) using an ephemeral `PiRpcClient` session with graceful fallback, plus 2 new unit tests (`158 passed, 1 skipped`).
 - Synced updated files into the running LAB container and triggered a live Weekly Review into the LAB forum (`Weekly Review — Nov 22–29, 2026`, post `1576397252912746517`).
 - Simplified `WeeklyReviewLoop` (`src/socratic_partner/judgment.py`, `src/socratic_partner/prompts.py`) to strictly 7 days of `#my-timeline` (`WEEKLY_REVIEW_SOURCES = ("my-timeline",)`, `WEEKLY_REVIEW_WINDOW_DAYS = 7`) with 3 sharper bullet lenses (`What actually moved`, `Where you drifted`, `The uncomfortable signal`) and a clean 7-day `.md` context attachment.
-- Verified live in LAB forum (`Weekly Review — Nov 22–29, 2026`, post `1576446143695425587`, `degraded=False`) — owner approved the baseline format and tone. Step 1 (Weekly Reviews) is complete.
+- Upgraded `DecisionsLoop` (`src/socratic_partner/judgment.py`, `src/socratic_partner/prompts.py`, `src/socratic_partner/hub_adapter.py`) to V1 once-daily (skip-when-idle) LLM extraction over the last 72h of `#my-timeline`, pre-filling `Title`, `Choice`, `Why`, `Expected outcome`, and `What could prove this wrong` (with `disprove:` edit support).
+- Added `/decisions enabled:true|false` slash command (default paused on boot when `SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false`) so the owner can run V1 Decisions in bursts with zero idle LLM cost while V2 is designed.
+- Registered `SOCRATIC_PARTNER_LAB_CHANNEL_ID` (`#lab-text`) alongside `#reflection` with `discord-hub` on startup so LAB draft-thread replies are delivered cleanly.
+- Updated `DECISION_COMMANDS_MESSAGE` wording (`_This has not been posted to 📁decisions yet._`).
+- Documented V2 Judgment (**Agnostic Salience Queue / Candidate Ledger**) in `docs/roadmap.md`, confirming it belongs inside `socratic-partner` (not `observer`).
+- Updated `docs/project-state.md` and cut over to production (`SOCRATIC_PARTNER_REVIEWS_LOOP_ENABLED=true`, `SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false`, live mode).
 
 ### Decisions & Why
 - **Start Weekly Reviews simple (strictly 7 days of `#my-timeline`):** Giving the LLM too many sources before establishing a clear baseline of what a Weekly Review should be adds noise. We will simplify the Weekly Review input to strictly 7 days of `#my-timeline` once `personal-context` is fixed, then iterate from that baseline.
-- **Fix root data bugs in `personal-context`, not in `socratic-partner`:** `time_digest?days=7` ignoring `days` and deleted messages leaking into projections are `personal-context` responsibilities; split into `personal-context` session `06`.
+- **Keep `observer` strictly external:** Confirmed after reading `observer/README.md` and `opportunity-runner/README.md` that `observer` stays pure external-world ingestion with zero personal data; the V2 Salience Queue belongs in `socratic-partner`.
+- **V1 Decisions on-demand via `/decisions`:** Replaced noisy regex with once-daily skip-when-idle LLM extraction and kept `SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false` by default so the owner controls LLM spend via `/decisions enabled:true|false`.
 
 ### Intentional Weirdness
 -
@@ -49,6 +55,8 @@
 -
 
 ### Verification
-- `socratic-partner`: `.venv/Scripts/pytest -q` → `158 passed, 1 skipped`.
+- `socratic-partner`: `.venv/Scripts/pytest -q` → `159 passed, 1 skipped`.
 - `personal-context` Session `06` + `discord-hub` archive fixes deployed and verified live.
 - Live LAB Weekly Review (`1576446143695425587`) posted with 7-day `#my-timeline` synthesis and approved by owner.
+- Live LAB Decisions flow verified end-to-end inside the running container: `/decisions enabled:true` → 2 LLM-extracted draft threads in `#lab-text` → plain-text edit updated preview immediately → `approve` posted finalized Decision + `.md` attachment to `lab-forum` and archived draft thread → `cancel` discarded and archived second draft thread.
+- Production cutover: `SOCRATIC_PARTNER_REVIEWS_LOOP_ENABLED=true`, `SOCRATIC_PARTNER_DECISIONS_LOOP_ENABLED=false`, clean production image deployed and healthy in live mode.

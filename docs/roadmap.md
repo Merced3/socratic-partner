@@ -140,6 +140,20 @@ Possible experiences worth evaluating include conversation isolation, voice, pri
 
 **Thesis:** Different moments may justify different levels of reasoning effort, but added complexity is valuable only if measured use shows a meaningful quality or cost improvement.
 
+### V2 Judgment: Agnostic Salience Queue / Candidate Ledger
+
+**Outcome:** Instead of relying on fixed time windows (e.g., 48–72 hours) for `#reflection` openings, `📁decisions`, or `📁questions`, Socrates draws from a continuously maintained, ranked queue of open candidates across the full `personal-context` history.
+
+**Thesis:** Separating *background salience ranking* from *conversational surfacing* lets Socrates stay sharp and relevant: when new `#my-timeline` entries arrive, a lightweight pass compares them against open candidates (`decision`, `question`, `tension`) to either append evidence/update an existing item, create a new candidate, or ignore daily noise. When `/ask-now`, `/interval`, or `DecisionsLoop` fires, it pulls the highest-salience unresolved item.
+
+**Boundary note:** This belongs inside `socratic-partner` (consuming `personal-context`), **not** inside `observer` (which remains strictly neutral external-world ingestion).
+
+**Questions:**
+
+- What salience signals (recurrence, mission tension, unresolved age) best surface what actually matters?
+- How should completed `#reflection` threads or approved `📁decisions` feed back to decay or resolve candidates on the leaderboard?
+- How do we keep background ranking cost-bounded while still tapping older archive history?
+
 ## A second useful automation
 
 **Outcome:** Build another automation that produces an independent, recurring benefit—currently imagined as a research-and-ideas loop—without making Socrates responsible for unrelated work.

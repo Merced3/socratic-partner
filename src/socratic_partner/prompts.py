@@ -106,12 +106,35 @@ DECISION_TEMPLATE = """
 """.strip()
 
 DECISION_COMMANDS_MESSAGE = """
-_Nothing has been posted to `📁decisions` yet._
+_This has not been posted to `📁decisions` yet._
 **Commands in this thread:**
 - `approve` (or `post`) — publish this to `📁decisions` and archive this thread
 - `cancel` (or `skip`) — discard without posting and archive this thread
-- **Edit:** Reply with `title: ...`, `choice: ...`, `why: ...`, `outcome: ...`, or
-  `check-back: YYYY-MM-DD` (multiple lines OK).
+- **Edit:** Reply with `title: ...`, `choice: ...`, `why: ...`, `outcome: ...`,
+  `disprove: ...`, or `check-back: YYYY-MM-DD` (multiple lines OK).
+""".strip()
+
+DECISIONS_EXTRACTION_PROMPT = """
+You are reviewing recent `#my-timeline` journal entries to spot genuine, consequential
+unspoken decisions that have NOT already been logged in `📁decisions`.
+
+Ignore routine daily narration (e.g., "going to my car to Uber", "making burritos",
+"taking a shower", "heading to my parents' house"). Only extract real calls with meaningful
+tradeoffs, commitments, cancellations, financial/career/project/health pivots, or explicit
+changes of direction.
+
+Return ONLY a valid JSON array (no markdown fences, no commentary). If there are no genuine
+unspoken decisions, return `[]`.
+
+Each object in the array must have these exact string keys:
+- "source_record_id": exact id of the `#my-timeline` entry this came from
+- "title": concise decision title (max 72 chars)
+- "choice": what was actually decided (1–2 sentences)
+- "why": the stated or clearly implied reason from the entry
+- "expected_outcome": what the user expects to happen if this goes well
+- "disprove": one concrete signal that would show this call was wrong
+
+Return at most 2 highest-signal decisions.
 """.strip()
 
 
@@ -199,6 +222,35 @@ def build_weekly_review_synthesis_prompt(
     return (
         f"{WEEKLY_REVIEW_SYNTHESIS_PROMPT}\n\n"
         f"<weekly_context>\n{context_block}\n</weekly_context>"
+    )
+
+
+def build_decisions_extraction_prompt(
+    *,
+    timeline_records: list[dict[str, Any]],
+    existing_decision_titles: list[str],
+) -> str:
+    """Build the LLM extraction prompt for V1 unspoken-decision detection."""
+    entry_lines: list[str] = []
+    for rec in timeline_records[:50]:
+        rec_id = str(rec.get("id") or "").strip()
+        created_at = str(rec.get("created_at") or "")[:16].replace("T", " ")
+        content = str(rec.get("content") or "").strip()
+        if not rec_id or not content:
+            continue
+        snippet = (content[:500] + "...") if len(content) > 500 else content
+        entry_lines.append(f"- id={rec_id} [{created_at}] {snippet}")
+
+    entries_block = "\n".join(entry_lines) if entry_lines else "(None)"
+    existing_block = (
+        "\n".join(f"- {t}" for t in existing_decision_titles[:30])
+        if existing_decision_titles
+        else "(None)"
+    )
+    return (
+        f"{DECISIONS_EXTRACTION_PROMPT}\n\n"
+        f"<already_logged_decisions>\n{existing_block}\n</already_logged_decisions>\n\n"
+        f"<recent_timeline>\n{entries_block}\n</recent_timeline>"
     )
 
 
