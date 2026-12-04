@@ -29,9 +29,10 @@ from .prompts import (
 
 logger = logging.getLogger(__name__)
 
-# Easy-to-edit Weekly Review input scope: start simple with 7 days of #my-timeline.
+# Easy-to-edit Weekly Review input scope: 7 days of #my-timeline, Sun 4 AM -> Sun 4 AM local.
 WEEKLY_REVIEW_SOURCES: tuple[str, ...] = ("my-timeline",)
 WEEKLY_REVIEW_WINDOW_DAYS = 7
+WEEKLY_REVIEW_CUTOFF_HOUR = 4
 
 _DECISION_SIGNAL_RE = re.compile(
     r"\b("
@@ -426,12 +427,18 @@ class WeeklyReviewLoop:
         week_key = (iso.year, iso.week)
 
         degraded = False
-        since_iso = (now_utc - timedelta(days=WEEKLY_REVIEW_WINDOW_DAYS)).isoformat()
+        window_end_local = local_now.replace(
+            hour=WEEKLY_REVIEW_CUTOFF_HOUR, minute=0, second=0, microsecond=0
+        )
+        window_start_local = window_end_local - timedelta(days=WEEKLY_REVIEW_WINDOW_DAYS)
+        since_iso = window_start_local.astimezone(UTC).isoformat()
+        until_iso = window_end_local.astimezone(UTC).isoformat()
         timeline_records: list[dict[str, Any]] = []
         try:
             resp = await self._context.get_records(
                 sources=list(WEEKLY_REVIEW_SOURCES),
                 since=since_iso,
+                until=until_iso,
                 limit=100,
             )
             timeline_records = [
@@ -456,7 +463,10 @@ class WeeklyReviewLoop:
                 logger.warning("Weekly review LLM synthesis failed; falling back: %s", exc)
                 degraded = True
 
-        title = _format_week_range_title(local_now.date())
+        title = _format_week_range_title(
+            window_start_local.date(),
+            (window_end_local - timedelta(days=1)).date(),
+        )
         body = _format_weekly_review_draft(
             local_date=local_now.date(),
             timeline_records=timeline_records,
@@ -792,8 +802,7 @@ def _parse_check_back_date(raw: Any) -> date | None:
         return None
 
 
-def _format_week_range_title(end_date: date) -> str:
-    start_date = end_date - timedelta(days=7)
+def _format_week_range_title(start_date: date, end_date: date) -> str:
     start_month = start_date.strftime("%b")
     end_month = end_date.strftime("%b")
     if start_date.year != end_date.year:

@@ -280,6 +280,7 @@ async def test_weekly_review_loop_respects_america_chicago_sunday_noon() -> None
     """Verify Sunday 12:00 PM America/Chicago scheduling and pre-draft content."""
     created_posts: list[dict[str, Any]] = []
     attachments: list[tuple[str, bytes]] = []
+    records_params: list[dict[str, str]] = []
 
     def context_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/projections/time_digest":
@@ -291,6 +292,7 @@ async def test_weekly_review_loop_respects_america_chicago_sunday_noon() -> None
                 200, json={"name": "current_mission", "data": {"summary": "Build durable tools."}}
             )
         if request.url.path == "/records":
+            records_params.append(dict(request.url.params))
             return httpx.Response(
                 200,
                 json={
@@ -341,7 +343,10 @@ async def test_weekly_review_loop_respects_america_chicago_sunday_noon() -> None
         res_noon = await loop.tick(at_noon)
         assert res_noon.posted is True
         assert res_noon.post_id == 888
-        assert res_noon.title == "Weekly Review — Nov 22–29, 2026"
+        assert res_noon.title == "Weekly Review — Nov 22–28, 2026"
+        assert len(records_params) == 1
+        assert records_params[0]["since"] == "2026-11-22T10:00:00+00:00"
+        assert records_params[0]["until"] == "2026-11-29T10:00:00+00:00"
 
         # 19:00 UTC same Sunday -> already posted for this ISO week.
         later = datetime(2026, 11, 29, 19, 0, tzinfo=UTC)
