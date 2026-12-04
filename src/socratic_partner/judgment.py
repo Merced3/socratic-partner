@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -477,16 +478,9 @@ class WeeklyReviewLoop:
         post_id = int(raw_id) if raw_id is not None and str(raw_id).isdigit() else None
 
         if post_id is not None:
-            sources_label = ", ".join(WEEKLY_REVIEW_SOURCES)
             debug_bytes = _build_context_md(
                 heading=f"{title} — Raw Context Dump",
-                sections=[
-                    (
-                        f"Last {WEEKLY_REVIEW_WINDOW_DAYS} Days ({sources_label}, "
-                        f"{len(timeline_records)} records, since {since_iso})",
-                        timeline_records,
-                    ),
-                ],
+                sections=[("Context Records", timeline_records)],
             )
             try:
                 await self._hub.post_attachment(
@@ -628,6 +622,54 @@ def _parse_extracted_decisions(
     return results
 
 
+def _summarize_payload_observations(payload: Any) -> list[str]:
+    """Derive trustless summary lines strictly from the observed payload contents."""
+    if not isinstance(payload, list):
+        return []
+    dicts = [item for item in payload if isinstance(item, dict)]
+    summary: list[str] = [f"- **Records:** {len(payload)}"]
+    if not dicts:
+        return summary
+
+    source_counts = Counter(
+        str(item.get("source_name") or item.get("source")).strip()
+        for item in dicts
+        if item.get("source_name") or item.get("source")
+    )
+    if source_counts:
+        formatted_sources = ", ".join(
+            f"`{name}` ({count})"
+            for name, count in sorted(
+                source_counts.items(), key=lambda pair: (-pair[1], pair[0])
+            )
+        )
+        summary.append(f"- **Sources:** {formatted_sources}")
+
+    timestamps: list[tuple[datetime, str]] = []
+    for item in dicts:
+        raw_ts = item.get("created_at")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            continue
+        cleaned = raw_ts.strip()
+        try:
+            parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        timestamps.append((parsed.astimezone(UTC), cleaned))
+
+    if timestamps:
+        earliest_dt, earliest_raw = min(timestamps, key=lambda pair: pair[0])
+        latest_dt, latest_raw = max(timestamps, key=lambda pair: pair[0])
+        span_days = (latest_dt - earliest_dt).total_seconds() / 86400.0
+        summary.append(
+            f"- **Date range:** `{earliest_raw}` → `{latest_raw}` ({span_days:.1f} days)"
+        )
+
+    return summary
+
+
 def _build_context_md(
     *, heading: str, sections: list[tuple[str, Any]]
 ) -> bytes:
@@ -635,6 +677,10 @@ def _build_context_md(
     lines: list[str] = [f"# {heading}", ""]
     for section_title, payload in sections:
         lines.append(f"## {section_title}")
+        observations = _summarize_payload_observations(payload)
+        if observations:
+            lines.extend(observations)
+            lines.append("")
         lines.append("```json")
         lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
         lines.append("```")

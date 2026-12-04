@@ -741,3 +741,42 @@ async def test_decisions_loop_llm_extractor_and_enabled_toggle() -> None:
     finally:
         await ctx.close()
         await hub.close()
+
+
+def test_build_context_md_derives_observed_summary_from_payload() -> None:
+    """_build_context_md computes record count, sources, and date span from actual records."""
+    from socratic_partner.judgment import _build_context_md
+
+    md = _build_context_md(
+        heading="Test Dump",
+        sections=[
+            (
+                "Context Records",
+                [
+                    {
+                        "id": "1",
+                        "source_name": "my-timeline",
+                        "created_at": "2026-11-29T18:00:00Z",
+                    },
+                    {
+                        "id": "2",
+                        "source_name": "my-timeline",
+                        "created_at": "2026-11-22T18:00:00Z",
+                    },
+                    {
+                        "id": "3",
+                        "source_name": "mission",
+                        "created_at": "2026-11-25T12:00:00Z",
+                    },
+                ],
+            )
+        ],
+    ).decode("utf-8")
+
+    assert "- **Records:** 3" in md
+    assert "- **Sources:** `my-timeline` (2), `mission` (1)" in md
+    assert (
+        "- **Date range:** `2026-11-22T18:00:00Z` → `2026-11-29T18:00:00Z` (7.0 days)"
+        in md
+    )
+
